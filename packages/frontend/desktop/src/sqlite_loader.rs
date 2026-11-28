@@ -107,7 +107,10 @@ async fn read_workspace_snapshot(storage: &SqliteDocStorage) -> Result<Workspace
         WorkspaceDbTableName::DocCustomPropertyInfo,
     ] {
         let doc_id = table.local_doc_id();
-        if let Some(rec) = storage.get_doc_readonly(&doc_id).await?
+        if let Some(rec) = storage
+            .get_doc_readonly(&doc_id)
+            .await
+            .with_context(|| format!("failed to read SQLite workspace table `{doc_id}`"))?
             && !rec.bin.is_empty()
         {
             db_tables.push((table, rec.bin));
@@ -271,34 +274,56 @@ pub fn open_sqlite_workspace(path: impl AsRef<Path>) -> Result<(DesktopDocStore,
         .context("receiving sqlite workspace open reply")??;
 
     let client_id = random_client_id();
-    let table_refs: Vec<(WorkspaceDbTableName, &[u8])> =
-        db_tables.iter().map(|(t, b)| (*t, b.as_slice())).collect();
 
-    let db = if !root_bytes.is_empty() {
+    let mut db = if !root_bytes.is_empty() {
         WorkspaceDb::from_root_update_v1(
             space_id.clone(),
             "local-user",
             client_id,
             &root_bytes,
-            &table_refs,
+            &[],
         )
-        .unwrap_or_else(|_| WorkspaceDb::new(space_id.clone(), "local-user", client_id))
+        .with_context(|| format!("failed to decode SQLite workspace root `{space_id}`"))?
     } else {
         WorkspaceDb::new(space_id.clone(), "local-user", client_id)
     };
+    for (table, bytes) in &db_tables {
+        db.load_db_table(*table, bytes).with_context(|| {
+            format!(
+                "failed to decode SQLite workspace table `{}`",
+                table.local_doc_id()
+            )
+        })?;
+    }
     let pending_writebacks = db.pending_updates().len();
 
-    let folder_rows: Vec<FolderRow> = db
-        .db_table(WorkspaceDbTableName::Folders)
-        .and_then(|table| table.list_rows::<FolderRow>().ok())
-        .unwrap_or_default();
-    let doc_props: Vec<DocPropertiesRow> = db
-        .db_table(WorkspaceDbTableName::DocProperties)
-        .and_then(|table| table.list_rows::<DocPropertiesRow>().ok())
-        .unwrap_or_default();
+    let folder_rows: Vec<FolderRow> = match db.db_table(WorkspaceDbTableName::Folders) {
+        Some(table) => table.list_rows::<FolderRow>().with_context(|| {
+            format!(
+                "failed to read rows from SQLite workspace table `{}`",
+                WorkspaceDbTableName::Folders.local_doc_id()
+            )
+        })?,
+        None => Vec::new(),
+    };
+    let doc_props: Vec<DocPropertiesRow> = match db.db_table(WorkspaceDbTableName::DocProperties) {
+        Some(table) => table.list_rows::<DocPropertiesRow>().with_context(|| {
+            format!(
+                "failed to read rows from SQLite workspace table `{}`",
+                WorkspaceDbTableName::DocProperties.local_doc_id()
+            )
+        })?,
+        None => Vec::new(),
+    };
     let props_by_id: BTreeMap<String, DocPropertiesRow> =
         doc_props.into_iter().map(|p| (p.id.clone(), p)).collect();
-    let root_pages = db.root().list_pages().unwrap_or_default();
+    let root_pages = if !root_bytes.is_empty() {
+        db.root()
+            .list_pages()
+            .with_context(|| format!("failed to list pages from workspace root `{space_id}`"))?
+    } else {
+        Vec::new()
+    };
     let directory = WorkspaceDirectory::new(db);
 
     let mut docs = BTreeMap::new();
@@ -877,6 +902,109 @@ mod tests {
         let doc = store.get_doc("doc-edgeless-journal").unwrap();
         assert_eq!(doc.meta.default_mode, DocMode::Edgeless);
         assert_eq!(doc.meta.journal_date.as_deref(), Some("2026-11-28"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn open_sqlite_fails_with_table_name_when_doc_properties_corrupted() {
+        let temp_dir = std::env::temp_dir().join("affine-desktop-sqlite-corrupt-props-test");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("corrupt-props.affine");
+        let db_str = db_path.to_string_lossy().into_owned();
+
+        let mut ws_db = WorkspaceDb::new("ws-corrupt-props", "local-user", random_client_id());
+        ws_db.initialize_meta().unwrap();
+        ws_db
+            .create_page(
+                PageIdSource::Explicit("doc-valid"),
+                "Valid Page",
+                1_764_363_000,
+            )
+            .unwrap();
+        ws_db
+            .upsert_db_row(
+                WorkspaceDbTableName::Folders,
+                &FolderRow {
+                    id: "folder-valid".into(),
+                    parent_id: None,
+                    data: "Valid Folder".into(),
+                    folder_type: "folder".into(),
+                    index: "a0".into(),
+                },
+            )
+            .unwrap();
+        ws_db
+            .upsert_db_row(
+                WorkspaceDbTableName::DocProperties,
+                &DocPropertiesRow {
+                    id: "doc-valid".into(),
+                    primary_mode: Some("page".into()),
+                    edgeless_color_theme: None,
+                    journal: Some("2026-11-28".into()),
+                    page_width: None,
+                    is_template: None,
+                    integration_type: None,
+                    created_by: None,
+                    updated_by: None,
+                    custom_fields: BTreeMap::new(),
+                },
+            )
+            .unwrap();
+        let pending = ws_db.drain_pending_updates();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let writer = SqliteDocStorage::new(db_str.clone());
+            writer.connect().await.unwrap();
+            for (idx, upd) in pending.into_iter().enumerate() {
+                writer
+                    .push_update(&upd.doc_id, upd.update, 1_764_363_000 + idx as i64)
+                    .await
+                    .unwrap();
+            }
+            writer.checkpoint().await.unwrap();
+            writer.close().await;
+        });
+
+        // Baseline valid workspace opens cleanly with 1 page, 1 folder, 1 journal.
+        let (_, ok_stats) = open_sqlite_workspace(&db_path).unwrap();
+        assert_eq!(ok_stats.total_docs, 1);
+        assert_eq!(ok_stats.folder_rows, 1);
+        assert_eq!(ok_stats.journal_docs, 1);
+
+        // Corrupt `db$docProperties` bytes; opening must return Err naming `db$docProperties`
+        // rather than swallowing the decode failure and falling back to an empty workspace.
+        let props_doc_id = WorkspaceDbTableName::DocProperties.local_doc_id();
+        rt.block_on(async {
+            let writer = SqliteDocStorage::new(db_str.clone());
+            writer
+                .push_update(
+                    &props_doc_id,
+                    vec![0xFF, 0xFF, 0x00, 0xFE, 0xCA, 0xBE],
+                    1_764_363_999,
+                )
+                .await
+                .unwrap();
+            writer.checkpoint().await.unwrap();
+            writer.close().await;
+        });
+
+        let err = match open_sqlite_workspace(&db_path) {
+            Ok((_, stats)) => {
+                panic!("corrupted db$docProperties must return Err, not Ok with stats {stats:?}")
+            }
+            Err(err) => err,
+        };
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("db$docProperties"),
+            "error message must identify corrupted table `db$docProperties`, got: {msg}"
+        );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
