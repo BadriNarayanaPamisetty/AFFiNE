@@ -1,7 +1,7 @@
 # Working in `packages/frontend/hosts/ios/` (for agents)
 
 This directory holds the zero-CocoaPods iOS thin host for AFFiNE.
-It bridges `UIKit`, `CAMetalLayer`, ProMotion `CADisplayLink`, `UITextInput`, system `UITextInteraction` (`.editable` / `.nonEditable`) + `UIEditMenuInteraction`, per-frame keyboard avoidance (`KeyboardAvoidanceCoordinator`), system `PDFKit` page rasterization (`PdfRendererBridge`), and UIKit haptics (`HapticsBridge`) to the Rust client workspace through a C ABI.
+It bridges `UIKit`, `CAMetalLayer`, ProMotion `CADisplayLink`, `UITextInput`, system `UITextInteraction` (`.editable` / `.nonEditable`) + `UIEditMenuInteraction`, per-frame keyboard avoidance (`KeyboardAvoidanceCoordinator`), system `PDFKit` page rasterization (`PdfRendererBridge`), UIKit haptics (`HapticsBridge`), and three zero-CocoaPods native-island bridges (`ShareExtensionBridge`, `AffinePaywallBridge`, `OnboardingSignInBridge`) to the Rust client workspace through a C ABI.
 
 ## Hard boundaries
 

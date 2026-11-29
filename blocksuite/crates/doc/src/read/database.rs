@@ -606,31 +606,41 @@ fn parse_views(value: Option<&JsonValue>) -> Vec<DatabaseView> {
                 .get("groupProperties")
                 .and_then(JsonValue::as_array)
                 .map(|props| {
-                    props
-                        .iter()
-                        .filter_map(|p| {
-                            let pobj = p.as_object()?;
-                            let key = pobj.get("key")?.as_str()?.to_string();
-                            let hide = pobj
-                                .get("hide")
-                                .and_then(JsonValue::as_bool)
-                                .unwrap_or(false);
-                            let manually_card_sort = pobj
-                                .get("manuallyCardSort")
-                                .and_then(JsonValue::as_array)
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|v| v.as_str().map(str::to_string))
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            Some(DatabaseGroupProperty {
-                                key,
+                    let mut merged: Vec<DatabaseGroupProperty> = Vec::with_capacity(props.len());
+                    for p in props {
+                        let Some(pobj) = p.as_object() else { continue };
+                        let Some(key) = pobj.get("key").and_then(JsonValue::as_str) else {
+                            continue;
+                        };
+                        let hide = pobj
+                            .get("hide")
+                            .and_then(JsonValue::as_bool)
+                            .unwrap_or(false);
+                        let manually_card_sort: Vec<String> = pobj
+                            .get("manuallyCardSort")
+                            .and_then(JsonValue::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if let Some(existing) = merged.iter_mut().find(|g| g.key == key) {
+                            existing.hide |= hide;
+                            if existing.manually_card_sort.is_empty()
+                                && !manually_card_sort.is_empty()
+                            {
+                                existing.manually_card_sort = manually_card_sort;
+                            }
+                        } else {
+                            merged.push(DatabaseGroupProperty {
+                                key: key.to_string(),
                                 hide,
                                 manually_card_sort,
-                            })
-                        })
-                        .collect()
+                            });
+                        }
+                    }
+                    merged
                 })
                 .unwrap_or_default();
             let header =

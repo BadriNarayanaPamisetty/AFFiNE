@@ -15,7 +15,7 @@ use super::{
     start_headless_session,
 };
 
-fn build_db_visual_doc() -> Result<(DocState, String)> {
+fn build_db_visual_doc(extra_overflow_views: bool) -> Result<(DocState, String)> {
     let mut state = new_doc_state("Database Visual Parity")?;
     let db_id = "db-visual".to_string();
     {
@@ -201,7 +201,29 @@ fn build_db_visual_doc() -> Result<(DocState, String)> {
                             }
                         }),
                     },
-                ],
+                ]
+                .into_iter()
+                .chain(extra_overflow_views.then_some([
+                    DatabaseViewSpec {
+                        id: "v-roadmap".into(),
+                        name: "Release Roadmap".into(),
+                        mode: "table".into(),
+                        raw: json!({}),
+                    },
+                    DatabaseViewSpec {
+                        id: "v-backlog".into(),
+                        name: "Sprint Backlog".into(),
+                        mode: "table".into(),
+                        raw: json!({}),
+                    },
+                    DatabaseViewSpec {
+                        id: "v-triage".into(),
+                        name: "QA Triage".into(),
+                        mode: "table".into(),
+                        raw: json!({}),
+                    },
+                ]).into_iter().flatten())
+                .collect(),
                 cells,
             }),
             Some("p-note"),
@@ -250,7 +272,7 @@ pub(super) fn render_db_visual_evidence(
         (PlaygroundTheme::Dark, "dark"),
     ] {
         for (view_id, view_name) in views {
-            let (state, db_id) = build_db_visual_doc()?;
+            let (state, db_id) = build_db_visual_doc(false)?;
             let session = start_headless_session(
                 1280,
                 860,
@@ -271,7 +293,7 @@ pub(super) fn render_db_visual_evidence(
 
     if include_phone {
         for (view_id, view_name) in views {
-            let (state, db_id) = build_db_visual_doc()?;
+            let (state, db_id) = build_db_visual_doc(false)?;
             let session = start_headless_session(
                 390,
                 844,
@@ -288,6 +310,29 @@ pub(super) fn render_db_visual_evidence(
             })?;
             session.settle(120);
             let stem = format!("{prefix}-db-phone-{view_name}-light");
+            save_session_png(&session, &out_dir.join(format!("{stem}.png")), &stem)?;
+        }
+        for (theme, theme_name) in [
+            (PlaygroundTheme::Light, "light"),
+            (PlaygroundTheme::Dark, "dark"),
+        ] {
+            let (state, db_id) = build_db_visual_doc(true)?;
+            let session = start_headless_session(
+                390,
+                844,
+                PlaygroundOptions {
+                    theme,
+                    form_factor: playground::FormFactor::Phone,
+                    database_readonly: false,
+                    ..Default::default()
+                },
+            )?;
+            session.view(|v, cx| {
+                v.set_document(state, cx);
+                v.set_database_active_view(&db_id, "v-roadmap", cx);
+            })?;
+            session.settle(120);
+            let stem = format!("{prefix}-db-phone-tabs-overflow-{theme_name}");
             save_session_png(&session, &out_dir.join(format!("{stem}.png")), &stem)?;
         }
     }

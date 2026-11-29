@@ -35,6 +35,37 @@ unsafe fn c_str_opt<'a>(ptr: *const c_char) -> Option<&'a str> {
     unsafe { CStr::from_ptr(ptr) }.to_str().ok()
 }
 
+/// Returns whether the live `PlaygroundView` is currently rendering in dark theme.
+///
+/// # Safety
+/// `host` must be null or a live pointer returned by `affine_ios_host_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn affine_ios_host_is_dark_theme(host: *const AffineIosHost) -> bool {
+    let Some(host) = (unsafe { host.as_ref() }) else {
+        return false;
+    };
+    host.editor
+        .borrow()
+        .as_ref()
+        .is_some_and(IosEditorRuntime::is_dark_theme)
+}
+
+/// Switches the live `PlaygroundView` between light (`false`) and dark (`true`) themes.
+///
+/// # Safety
+/// `host` must be null or a live pointer returned by `affine_ios_host_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn affine_ios_host_set_dark_theme(host: *mut AffineIosHost, dark: bool) {
+    let Some(host) = (unsafe { host.as_mut() }) else {
+        return;
+    };
+    if let Some(editor) = host.editor.borrow_mut().as_mut() {
+        editor.set_dark_theme(dark);
+    } else {
+        host.state.request_frame();
+    }
+}
+
 /// Returns the `CAMetalLayer *` owned by `MetalRenderer` on iOS, or null on non-iOS hosts.
 ///
 /// # Safety

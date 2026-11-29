@@ -9,6 +9,9 @@ enum WorkspaceStorageBridgeError: Error, Equatable {
 
 /// Thin Swift wrapper over the in-place 0.27.5 SQLite WAL C ABI in `affine_mobile_host.h`.
 final class WorkspaceStorageBridge {
+  let spaceType: String
+  let peer: String
+  let spaceId: String
   private var handle: OpaquePointer?
 
   init(
@@ -62,6 +65,9 @@ final class WorkspaceStorageBridge {
     guard let opened else {
       throw WorkspaceStorageBridgeError.openFailed
     }
+    self.spaceType = spaceType
+    self.peer = peer
+    self.spaceId = spaceId
     self.handle = opened
   }
 
@@ -168,6 +174,28 @@ final class WorkspaceStorageBridge {
   func checkpoint() -> Bool {
     guard let handle else { return false }
     return affine_ios_workspace_checkpoint(handle)
+  }
+
+  func readBlob(key: String) -> Data? {
+    guard let handle else { return nil }
+    let buffer = key.withCString { affine_ios_workspace_read_blob(handle, $0) }
+    return takeBytes(buffer)
+  }
+
+  func ingestShareItem(requestJson: String, blobBytes: Data) -> String? {
+    guard let handle else { return nil }
+    let ptr: UnsafeMutablePointer<CChar>? = requestJson.withCString { cReq in
+      if blobBytes.isEmpty {
+        return affine_ios_workspace_ingest_share_item(handle, cReq, nil, 0)
+      }
+      return blobBytes.withUnsafeBytes { raw in
+        let base = raw.bindMemory(to: UInt8.self).baseAddress
+        return affine_ios_workspace_ingest_share_item(handle, cReq, base, blobBytes.count)
+      }
+    }
+    guard let ptr else { return nil }
+    defer { affine_ios_string_free(ptr) }
+    return String(cString: ptr)
   }
 
   private func takeBytes(_ buffer: AffineIosByteBuffer) -> Data? {

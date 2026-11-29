@@ -251,8 +251,8 @@ pub fn layout_database_block(
             let text_w = (visual_rect.w - 34.0).max(1.0);
             let raw_clip = FlowRect::new(text_x, visual_rect.y, text_w, tab_h);
             let text_clip = if let Some(clip) = clip_strip {
-                let cx0 = raw_clip.x.max(clip.x);
-                let cx1 = raw_clip.right().min(clip.right());
+                let cx0 = raw_clip.x.max(clip.x + 2.0);
+                let cx1 = raw_clip.right().min(clip.right() - 2.0);
                 FlowRect::new(cx0, raw_clip.y, (cx1 - cx0).max(0.0), raw_clip.h)
             } else {
                 raw_clip
@@ -312,6 +312,40 @@ pub fn layout_database_block(
                 emit_tab(tab, cursor, y, Some(clip_rect));
             }
             cursor += tab.w + tab_gap;
+        }
+        if max_scroll > 0.5 {
+            let step_w = 4.0_f32;
+            if scroll_x < max_scroll - 0.5 {
+                for (i, a) in [0.15_f32, 0.35, 0.58, 0.78, 0.92, 1.0]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let rx = strip_right - step_w * (6 - i) as f32;
+                    if rx >= strip_left {
+                        prims.push(DatabasePrim::Quad {
+                            rect: axis.map_rect(FlowRect::new(rx, y, step_w, tab_h)),
+                            fill: Some(palette.background.opacity(a)),
+                            border: None,
+                            radius: 0.0,
+                            dashed: false,
+                        });
+                    }
+                }
+            }
+            if scroll_x > 0.5 {
+                for (i, a) in [1.0_f32, 0.75, 0.45, 0.18].into_iter().enumerate() {
+                    let rx = strip_left + i as f32 * step_w;
+                    if rx + step_w <= strip_right {
+                        prims.push(DatabasePrim::Quad {
+                            rect: axis.map_rect(FlowRect::new(rx, y, step_w, tab_h)),
+                            fill: Some(palette.background.opacity(a)),
+                            border: None,
+                            radius: 0.0,
+                            dashed: false,
+                        });
+                    }
+                }
+            }
         }
     } else {
         // Desktop: single horizontal toolbar row (`databaseToolbarRowStyles`):

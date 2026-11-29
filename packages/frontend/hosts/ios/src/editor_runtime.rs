@@ -233,6 +233,53 @@ impl IosEditorRuntime {
         self.dispatcher.drain_ready()
     }
 
+    pub(crate) fn is_dark_theme(&self) -> bool {
+        self.app
+            .update(|cx| {
+                self.view.read_with(cx, |view, _| {
+                    view.theme() == playground::PlaygroundTheme::Dark
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn set_dark_theme(&mut self, dark: bool) {
+        let target = if dark {
+            playground::PlaygroundTheme::Dark
+        } else {
+            playground::PlaygroundTheme::Light
+        };
+        let _ = self.app.update(|cx| {
+            let _ = self.view.update(cx, |view, _window, cx| {
+                if view.theme() != target {
+                    view.set_theme(target, cx);
+                }
+            });
+        });
+        self.request_frame();
+    }
+
+    pub(crate) fn clear_color_rgba(&self) -> u32 {
+        let bg = self
+            .app
+            .update(|cx| {
+                self.view
+                    .read_with(cx, |view, _| view.theme().palette().background)
+            })
+            .ok();
+        match bg {
+            Some(hsla) => {
+                let rgba: ui::Rgba = hsla.into();
+                let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+                let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+                let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+                let a = (rgba.a.clamp(0.0, 1.0) * 255.0).round() as u32;
+                (r << 24) | (g << 16) | (b << 8) | a
+            }
+            None => IosHostState::DEFAULT_CLEAR_COLOR_RGBA,
+        }
+    }
+
     pub(crate) fn render_frame(&mut self, timestamp_sec: f64) -> u32 {
         #[cfg(not(target_os = "ios"))]
         let _ = self.dispatcher.drain_ready();
@@ -244,18 +291,7 @@ impl IosEditorRuntime {
         if timestamp_sec.is_finite() {
             self.last_frame_timestamp_sec = timestamp_sec;
         }
-        let is_dark = self
-            .app
-            .update(|cx| {
-                self.view
-                    .read_with(cx, |v, _| v.theme() == playground::PlaygroundTheme::Dark)
-            })
-            .unwrap_or(false);
-        if is_dark {
-            0x1414_14FF
-        } else {
-            IosHostState::DEFAULT_CLEAR_COLOR_RGBA
-        }
+        self.clear_color_rgba()
     }
 
     pub(crate) fn set_form_factor(&mut self, form_factor: FormFactor) {

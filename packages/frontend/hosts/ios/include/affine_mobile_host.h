@@ -284,6 +284,10 @@ bool affine_ios_host_wants_code_input(const AffineIosHost *host);
 
 typedef void (*AffineTextInputChangedCallback)(uint8_t change_kind, void *user_data);
 
+bool affine_ios_host_is_dark_theme(const AffineIosHost *host);
+
+void affine_ios_host_set_dark_theme(AffineIosHost *host, bool dark);
+
 void *affine_ios_host_metal_layer(const AffineIosHost *host);
 
 size_t affine_ios_host_utf16_len(const AffineIosHost *host);
@@ -803,6 +807,56 @@ char *affine_ios_host_doc_text_between_tokens(
     uint64_t start_endpoint_token,
     uint64_t end_endpoint_token);
 
+/* Zero-CocoaPods iOS Native Islands (Atomic SQLite ShareExtension, AffinePaywall, Onboarding/SignIn). */
+
+char *affine_ios_workspace_ingest_share_item(
+    const AffineIosWorkspace *ws,
+    const char *request_json,
+    const uint8_t *blob_bytes_ptr,
+    size_t blob_bytes_len);
+
+AffineIosByteBuffer affine_ios_workspace_read_blob(
+    const AffineIosWorkspace *ws,
+    const char *blob_key);
+
+bool affine_ios_island_paywall_set_products_json(
+    AffineIosHost *host,
+    const char *products_json);
+
+bool affine_ios_island_paywall_begin_purchase(
+    AffineIosHost *host,
+    const char *product_id);
+
+bool affine_ios_island_paywall_complete_jws(
+    AffineIosHost *host,
+    const char *product_id,
+    const char *transaction_id,
+    const char *jws_representation);
+
+bool affine_ios_island_paywall_finish_non_verified(
+    AffineIosHost *host,
+    uint8_t outcome_kind,
+    const char *reason);
+
+bool affine_ios_island_paywall_clear_entitlements(AffineIosHost *host);
+
+char *affine_ios_island_paywall_state_json(const AffineIosHost *host);
+
+bool affine_ios_island_onboarding_begin_oauth(
+    AffineIosHost *host,
+    const char *csrf_state);
+
+bool affine_ios_island_onboarding_complete_apple(
+    AffineIosHost *host,
+    const char *user_identifier,
+    const char *identity_token_jws);
+
+bool affine_ios_island_onboarding_complete_oauth(
+    AffineIosHost *host,
+    const char *code,
+    const char *state);
+
+char *affine_ios_island_onboarding_state_json(const AffineIosHost *host);
 #ifdef __cplusplus
 }
 #endif

@@ -489,6 +489,8 @@ final class MetalHostView: UIView, UITextInput {
     set {}
   }
 
+  var keyboardAppearance: UIKeyboardAppearance = .default
+
   func syncCodeInputTraitsIfNeeded() {
     let next = wantsCodeInput
     if next != lastWantsCodeInput {
@@ -1643,7 +1645,6 @@ final class MetalHostView: UIView, UITextInput {
       _ = resignFirstResponder()
     }
   }
-
   override func didMoveToWindow() {
     super.didMoveToWindow()
     onDidMoveToWindow?()
@@ -1816,6 +1817,9 @@ final class MetalHostViewController:
   private let textRenderingBridge = TextRenderingBridge()
   private let hapticsBridge = HapticsBridge()
   private let bootstrapCoordinator = HostBootstrapCoordinator()
+  private let shareExtensionBridge = ShareExtensionBridge()
+  private let paywallBridge = AffinePaywallBridge()
+  private let onboardingSignInBridge = OnboardingSignInBridge()
   private var editorMetalLayer: CAMetalLayer?
   private var textInteraction: UITextInteraction?
   private var textInteractionIsReadonly = false
@@ -1867,6 +1871,64 @@ final class MetalHostViewController:
   var haptics: HapticsBridge { hapticsBridge }
   var textRenderer: TextRenderingBridge { textRenderingBridge }
   var hostPointer: OpaquePointer? { hostHandle }
+  var shareExtension: ShareExtensionBridge { shareExtensionBridge }
+  var paywall: AffinePaywallBridge { paywallBridge }
+  var onboardingSignIn: OnboardingSignInBridge { onboardingSignInBridge }
+
+  /// Routes incoming `affine://auth/callback?...` and `affine://share-inbox` URLs from `SceneDelegate`
+  /// without exposing any raw host pointers outside the view controller.
+  @discardableResult
+  func handleIncomingUrl(_ url: URL) -> Bool {
+    guard let handle = hostHandle else {
+      return false
+    }
+    guard url.scheme?.lowercased() == "affine" else {
+      return false
+    }
+    let hostComponent = url.host?.lowercased() ?? ""
+    if hostComponent == "share-inbox" {
+      let ingested = drainPendingShareInbox(into: handle)
+      affine_ios_host_request_frame(handle)
+      wakeDisplayLink()
+      return ingested >= 0
+    }
+    guard hostComponent == "auth" else {
+      return false
+    }
+    let handled = onboardingSignInBridge.handleOAuthCallbackUrl(url, host: handle)
+    if handled {
+      affine_ios_host_request_frame(handle)
+      wakeDisplayLink()
+    }
+    return handled
+  }
+
+  @discardableResult
+  private func drainPendingShareInbox(into handle: OpaquePointer) -> Int {
+    let preferredWorkspaceId = bootstrapCoordinator.lastSnapshot?.entries["last_workspace_id"]
+    let activeWorkspace = preferredWorkspaceId.flatMap { bootstrapCoordinator.workspace(id: $0) }
+      ?? bootstrapCoordinator.allowlistedLocalIds
+        .compactMap { bootstrapCoordinator.workspace(id: $0) }
+        .first
+    return shareExtensionBridge.drainAndIngestIntoHost(
+      handle,
+      workspace: activeWorkspace,
+      resolveWorkspace: { [weak self] wsId in
+        self?.bootstrapCoordinator.workspace(id: wsId)
+      }
+    )
+  }
+
+  /// Triggers native Sign in with Apple through `OnboardingSignInBridge`.
+  func triggerAppleSignIn(completion: @escaping (Bool) -> Void) {
+    onboardingSignInBridge.beginAppleSignIn(completion: completion)
+  }
+
+  /// Initiates a StoreKit 2 purchase through `AffinePaywallBridge` (finishes only after Rust records JWS).
+  @available(iOS 15.0, *)
+  func triggerPaywallPurchase(productId: String) async -> Bool {
+    await paywallBridge.purchaseProduct(productId: productId)
+  }
 
   override func loadView() {
     let root = UIView()
@@ -1921,6 +1983,9 @@ final class MetalHostViewController:
         hostView.layer.insertSublayer(metalLayer, at: 0)
         editorMetalLayer = metalLayer
       }
+      onboardingSignInBridge.attach(window: view.window, host: handle)
+      paywallBridge.attach(host: handle)
+      paywallBridge.startTransactionListener()
     }
     applyClearColor(TextRenderingBridge.defaultClearColorRgba)
 
@@ -1931,6 +1996,9 @@ final class MetalHostViewController:
 
     hostView.onDidMoveToWindow = { [weak self] in
       self?.attachSystemGestureObservers()
+      if let self, let handle = self.hostHandle {
+        self.onboardingSignInBridge.attach(window: self.view.window, host: handle)
+      }
     }
     hostView.onQuerySystemGestureActive = { [weak self] in
       self?.isSystemSelectionGestureActive ?? false
@@ -2097,6 +2165,10 @@ final class MetalHostViewController:
         handle,
         AffineClipboardProvider(write_json: nil, read_json: nil, user_data: nil)
       )
+      MainActor.assumeIsolated {
+        onboardingSignInBridge.detach()
+        paywallBridge.detach()
+      }
       textRenderingBridge.detach()
       pdfRendererBridge.detach(from: handle)
       hapticsBridge.detach(from: handle)
@@ -2122,10 +2194,34 @@ final class MetalHostViewController:
       view.window?.backgroundColor = bg
     }
     let expectedStyle: UIUserInterfaceStyle = textRenderingBridge.isDarkCanvas ? .dark : .light
-    if overrideUserInterfaceStyle != expectedStyle || textRenderingBridge.isDarkCanvas != wasDark {
+    let targetKeyboard: UIKeyboardAppearance = textRenderingBridge.isDarkCanvas ? .dark : .light
+    if overrideUserInterfaceStyle != expectedStyle
+      || textRenderingBridge.isDarkCanvas != wasDark
+      || hostView.keyboardAppearance != targetKeyboard
+    {
       overrideUserInterfaceStyle = expectedStyle
+      view.overrideUserInterfaceStyle = expectedStyle
+      hostView.overrideUserInterfaceStyle = expectedStyle
+      view.window?.overrideUserInterfaceStyle = expectedStyle
+      if hostView.keyboardAppearance != targetKeyboard {
+        hostView.keyboardAppearance = targetKeyboard
+        if hostView.isFirstResponder {
+          hostView.reloadInputViews()
+        }
+      }
       setNeedsStatusBarAppearanceUpdate()
     }
+  }
+
+  /// Renders one dirty frame immediately and syncs background/dark-chrome appearance.
+  @discardableResult
+  func renderFrameNow(timestamp: Double = CACurrentMediaTime()) -> UInt32 {
+    guard let handle = hostHandle else { return 0 }
+    let clearRgba = affine_ios_host_render_frame(handle, timestamp)
+    if clearRgba != 0 {
+      applyClearColor(clearRgba)
+    }
+    return clearRgba
   }
 
   private var isSystemSelectionGestureActive: Bool {
@@ -2494,6 +2590,7 @@ final class MetalHostViewController:
 
   @objc private func handleWillEnterForeground() {
     if let handle = hostHandle {
+      _ = drainPendingShareInbox(into: handle)
       affine_ios_host_request_frame(handle)
     }
     wakeDisplayLink()

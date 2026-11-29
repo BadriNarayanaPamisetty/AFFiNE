@@ -195,7 +195,7 @@ impl PageDocSession {
     }
 
     pub fn dedent_block(&mut self, id: &str, now_ms: u64) -> DocResult<PageCommit> {
-        let (parent, slot) = self.parent_slot(id)?;
+        let (parent, slot, parent_had_dups) = self.parent_slot_with_dups(id)?;
         let p_flavour = self.read_unknown_block(&parent)?.flavour;
         if !matches!(p_flavour.as_str(), "affine:paragraph" | "affine:list") {
             return Err(DocError::InvalidState(
@@ -203,11 +203,16 @@ impl PageDocSession {
             ));
         }
         let p_children = self.unique_children(&parent)?;
-        let p_child_count = self.unique_children(id)?.len();
+        let (id_children, id_had_dups) = self.unique_children_with_dups(id)?;
+        let p_child_count = id_children.len();
         let (grandparent, parent_slot) = self.parent_slot(&parent)?;
         self.structural_edit(now_ms, |page| {
-            page.dedup_children_in_tx(&parent)?;
-            page.dedup_children_in_tx(id)?;
+            if parent_had_dups {
+                page.dedup_children_in_tx(&parent)?;
+            }
+            if id_had_dups {
+                page.dedup_children_in_tx(id)?;
+            }
             let tail = &p_children[slot as usize + 1..];
             if !tail.is_empty() {
                 page.session.array_remove(
@@ -357,7 +362,7 @@ impl PageDocSession {
         locally_collapsed: bool,
         now_ms: u64,
     ) -> DocResult<PageCommit> {
-        let graph = self.child_graph()?;
+        let (graph, dup_parents) = self.child_graph_with_dups()?;
         if graph.contains_key(new_block_id) {
             return Err(DocError::InvalidState("duplicate block id".into()));
         }
@@ -429,6 +434,8 @@ impl PageDocSession {
             .find(|(key, _)| key == "prop:text")
             .ok_or_else(|| DocError::InvalidState("split requires a text block".into()))?;
         text.1 = SessionValue::Text(tail);
+        let parent_had_dups = dup_parents.contains(parent);
+        let block_had_dups = dup_parents.contains(block_id);
         self.structural_edit(now_ms, |page| {
             if length > split_utf16 {
                 page.session
@@ -439,14 +446,18 @@ impl PageDocSession {
                 new_block_id.to_owned(),
                 SessionValue::Map(entries),
             )?;
-            page.dedup_children_in_tx(parent)?;
+            if parent_had_dups {
+                page.dedup_children_in_tx(parent)?;
+            }
             page.session.array_insert(
                 &children_target(parent),
                 index as u64,
                 vec![SessionValue::Any(Any::String(new_block_id.into()))],
             )?;
             if split_utf16 == 0 && !is_page && !children.is_empty() {
-                page.dedup_children_in_tx(block_id)?;
+                if block_had_dups {
+                    page.dedup_children_in_tx(block_id)?;
+                }
                 page.session
                     .array_remove(&children_target(block_id), 0, children.len() as u64)?;
                 page.session
@@ -503,11 +514,19 @@ impl PageDocSession {
         survivors: &[String],
         now_ms: u64,
     ) -> DocResult<PageCommit> {
-        let graph = self.child_graph()?;
+        let (graph, dup_parents) = self.child_graph_with_dups()?;
         let mut removed = intermediate.to_vec();
         removed.push(end.0.to_owned());
         self.join_range(
-            &graph, start.0, start.1, end.0, end.1, &removed, survivors, now_ms,
+            &graph,
+            &dup_parents,
+            start.0,
+            start.1,
+            end.0,
+            end.1,
+            &removed,
+            survivors,
+            now_ms,
         )
     }
 
@@ -515,6 +534,7 @@ impl PageDocSession {
     fn join_range(
         &mut self,
         graph: &ChildGraph,
+        dup_parents: &BTreeSet<String>,
         start: &str,
         from: u64,
         end: &str,
@@ -583,7 +603,9 @@ impl PageDocSession {
                     .map(|(index, _)| index as u64)
                     .collect();
                 if !to_remove.is_empty() {
-                    page.dedup_children_in_tx(id)?;
+                    if dup_parents.contains(id.as_str()) {
+                        page.dedup_children_in_tx(id)?;
+                    }
                     for index in to_remove {
                         page.session.array_remove(&children_target(id), index, 1)?;
                     }
@@ -591,19 +613,25 @@ impl PageDocSession {
             }
             if !moved.is_empty() {
                 if title {
-                    page.dedup_children_in_tx(&dest)?;
+                    if dup_parents.contains(dest.as_str()) {
+                        page.dedup_children_in_tx(&dest)?;
+                    }
                     page.session
                         .array_insert(&children_target(&dest), 0, child_values(moved))?;
                 } else if crate::schema::is_leaf_flavour(&flavour) {
-                    let (parent, slot) = page.parent_slot(start)?;
-                    page.dedup_children_in_tx(&parent)?;
+                    let (parent, slot, parent_had_dups) = page.parent_slot_with_dups(start)?;
+                    if parent_had_dups {
+                        page.dedup_children_in_tx(&parent)?;
+                    }
                     page.session.array_insert(
                         &children_target(&parent),
                         slot + 1,
                         child_values(moved),
                     )?;
                 } else {
-                    page.dedup_children_in_tx(&dest)?;
+                    if dup_parents.contains(dest.as_str()) {
+                        page.dedup_children_in_tx(&dest)?;
+                    }
                     page.session
                         .array_push(&children_target(&dest), child_values(moved))?;
                 }
@@ -667,7 +695,7 @@ impl PageDocSession {
         );
         let old_flavour = self.read_unknown_block(id)?.flavour;
         let old_children = self.unique_children(id)?;
-        let (parent, slot) = self.parent_slot(id)?;
+        let (parent, slot, parent_had_dups) = self.parent_slot_with_dups(id)?;
         let same = old_flavour == spec.flavour();
         if !same
             && self
@@ -704,7 +732,9 @@ impl PageDocSession {
                 let align = page
                     .session
                     .get_map_value(&block_target(id), "prop:textAlign")?;
-                page.dedup_children_in_tx(&parent)?;
+                if parent_had_dups {
+                    page.dedup_children_in_tx(&parent)?;
+                }
                 page.add_block(replacement_id, spec, Some(&parent), Some(slot), now_ms)?;
                 if !delta.is_empty() {
                     page.apply_text_delta(replacement_id, "prop:text", &delta, now_ms)?;

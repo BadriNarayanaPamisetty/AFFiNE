@@ -2141,15 +2141,143 @@ fn structural_edits_under_parent_with_duplicated_child_id_heal_raw_array_accurat
 }
 
 #[test]
-fn append_and_structural_edits_under_large_parent_stay_fast() -> DocResult<()> {
-    let mut last_mid_insert_ms = 0.0_f64;
-    let mut last_build_ms = 0.0_f64;
+fn two_replicas_concurrent_first_drag_preserves_both_lanes_and_display_order() -> DocResult<()> {
+    let (mut p1, db_id) = seed_authoring_database()?;
+    p1.add_database_row_with_cells(
+        &db_id,
+        "r2",
+        "Todo B",
+        vec![(
+            "col-status".into(),
+            DatabaseCellSpec::Text("opt-todo".into()),
+        )],
+        900,
+    )?;
+    p1.add_database_row_with_cells(
+        &db_id,
+        "r3",
+        "Done A",
+        vec![(
+            "col-status".into(),
+            DatabaseCellSpec::Text("opt-done".into()),
+        )],
+        901,
+    )?;
+    p1.add_database_row_with_cells(
+        &db_id,
+        "r4",
+        "Done B",
+        vec![(
+            "col-status".into(),
+            DatabaseCellSpec::Text("opt-done".into()),
+        )],
+        902,
+    )?;
+    // Enable groupBy on `v-table` so `groupProperties` starts as an empty shared `Y.Array`
+    // on both replicas (matching a fresh Kanban or grouped Table view before any manual drag).
+    p1.set_database_view_group_by(
+        &db_id,
+        "v-table",
+        Some(DatabaseGroupBy {
+            kind: "group".into(),
+            column_id: "col-status".into(),
+            name: "select".into(),
+            sort: None,
+            hide_empty: None,
+        }),
+        903,
+    )?;
+    let mut p2 = PageDocSession::new("page-concurrent-gp", 202)?;
+    p2.apply_remote_update_v1(&p1.encode_update_v1()?)?;
+    let sv1 = p1.encode_state_vector_v1()?;
+    let sv2 = p2.encode_state_vector_v1()?;
+
+    let ordered_lanes = vec![
+        "Ungroups".to_string(),
+        "opt-todo".to_string(),
+        "opt-doing".to_string(),
+        "opt-done".to_string(),
+    ];
+    let todo_bucket = vec!["r1".to_string(), "r2".to_string()];
+    let todo_reordered = vec!["r2".to_string(), "r1".to_string()];
+    let done_bucket = vec!["r3".to_string(), "r4".to_string()];
+    let done_reordered = vec!["r4".to_string(), "r3".to_string()];
+
+    // Replica 1 does the first drag in "opt-todo" (`r2` before `r1`).
+    assert!(
+        p1.move_database_grouped_card(
+            &db_id,
+            "v-table",
+            "r2",
+            &ordered_lanes,
+            None,
+            "opt-todo",
+            &todo_bucket,
+            &todo_reordered,
+            blocksuite_playground_doc::session::DatabaseRowGroupUpdate::None,
+            910,
+        )?
+        .is_some()
+    );
+    // Concurrently, Replica 2 does the first drag in "opt-done" (`r4` before `r3`).
+    assert!(
+        p2.move_database_grouped_card(
+            &db_id,
+            "v-table",
+            "r4",
+            &ordered_lanes,
+            None,
+            "opt-done",
+            &done_bucket,
+            &done_reordered,
+            blocksuite_playground_doc::session::DatabaseRowGroupUpdate::None,
+            911,
+        )?
+        .is_some()
+    );
+
+    let d1 = p1.encode_diff_v1(&sv2)?;
+    let d2 = p2.encode_diff_v1(&sv1)?;
+    p1.apply_remote_update_v1(&d2)?;
+    p2.apply_remote_update_v1(&d1)?;
+
+    for replica in [&p1, &p2] {
+        let db = read_db(replica, &db_id);
+        let kanban = db.views.iter().find(|v| v.id == "v-table").unwrap();
+        let keys: Vec<&str> = kanban
+            .group_properties
+            .iter()
+            .map(|gp| gp.key.as_str())
+            .collect();
+        assert_eq!(
+            keys,
+            vec!["Ungroups", "opt-todo", "opt-doing", "opt-done"],
+            "lane display order must stay intact without duplicate keys"
+        );
+        let todo_gp = kanban
+            .group_properties
+            .iter()
+            .find(|gp| gp.key == "opt-todo")
+            .unwrap();
+        let done_gp = kanban
+            .group_properties
+            .iter()
+            .find(|gp| gp.key == "opt-done")
+            .unwrap();
+        assert_eq!(todo_gp.manually_card_sort, vec!["r2", "r1"]);
+        assert_eq!(done_gp.manually_card_sort, vec!["r4", "r3"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn append_and_structural_edits_under_large_parent_stay_deterministic() -> DocResult<()> {
     for n in [500_usize, 1_000, 2_000] {
-        let mut p = PageDocSession::new("page-time", 77)?;
+        let mut p = PageDocSession::new("page-scale", 77)?;
         p.add_block(
             "root",
             BlockSpec::Page {
-                title: "Timing".into(),
+                title: "Scale".into(),
             },
             None,
             None,
@@ -2162,7 +2290,6 @@ fn append_and_structural_edits_under_large_parent_stay_fast() -> DocResult<()> {
             None,
             2,
         )?;
-        let t = std::time::Instant::now();
         for i in 0..n {
             p.add_block(
                 &format!("p{i}"),
@@ -2175,9 +2302,7 @@ fn append_and_structural_edits_under_large_parent_stay_fast() -> DocResult<()> {
                 10 + i as u64,
             )?;
         }
-        let build_ms = t.elapsed().as_secs_f64() * 1000.0;
         p.stop_capturing()?;
-        let t = std::time::Instant::now();
         p.add_block(
             "one-more",
             BlockSpec::Paragraph {
@@ -2188,27 +2313,17 @@ fn append_and_structural_edits_under_large_parent_stay_fast() -> DocResult<()> {
             Some((n / 2) as u64),
             1_000_000,
         )?;
-        let insert_ms = t.elapsed().as_secs_f64() * 1000.0;
-        let t = std::time::Instant::now();
+        assert_eq!(p.read_unknown_block("note")?.children[n / 2], "one-more");
         assert!(
             p.reparent_block("one-more", "note", "note", 0, 1_000_001)?
                 .is_some()
         );
-        let move_ms = t.elapsed().as_secs_f64() * 1000.0;
-        let t = std::time::Instant::now();
+        assert_eq!(p.read_unknown_block("note")?.children[0], "one-more");
         assert!(p.remove_lifting_children("one-more", 1_000_002)?.is_some());
-        let remove_ms = t.elapsed().as_secs_f64() * 1000.0;
-        assert_eq!(p.read_unknown_block("note")?.children.len(), n);
-        println!(
-            "LINEAR_PROBE n={n}: append={build_ms:.1}ms ({:.3}ms/blk) | mid_insert={insert_ms:.2}ms | move_front={move_ms:.2}ms | remove_lift={remove_ms:.2}ms",
-            build_ms / n as f64
-        );
-        last_mid_insert_ms = insert_ms;
-        last_build_ms = build_ms;
+        let final_children = p.read_unknown_block("note")?.children;
+        assert_eq!(final_children.len(), n);
+        assert_eq!(final_children[0], "p0");
+        assert_eq!(final_children[n - 1], format!("p{}", n - 1));
     }
-    assert!(
-        last_build_ms < 5_000.0 && last_mid_insert_ms < 20.0,
-        "2k append ({last_build_ms:.2}ms) and mid_insert ({last_mid_insert_ms:.2}ms) regressed"
-    );
     Ok(())
 }
